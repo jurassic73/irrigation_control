@@ -119,10 +119,12 @@ If water drips from the black valve body itself (not from a fitting), the intern
 
 ### Resource usage (current build)
 
+Firmware 1.3.0 with over-the-air updates on:
+
 |       | Used     | Available | %   |
 | ----- | -------- | --------- | --- |
-| RAM   | 57 KB    | 320 KB    | 18% |
-| Flash | 1,075 KB | 3,264 KB  | 33% |
+| RAM   | 71 KB    | 320 KB    | 22% |
+| Flash | 1,313 KB | 3,264 KB  | 40% |
 
 ## Setup
 
@@ -142,6 +144,14 @@ If water drips from the black valve body itself (not from a fitting), the intern
 
    Both `secrets.h` and `location.h` are gitignored so your credentials and location stay off GitHub.
 
+4. Optional, recommended: turn on over-the-air updates by adding a password to `src/secrets.h`:
+
+   ```cpp
+   #define OTA_PASSWORD "a-long-random-password"
+   ```
+
+   Without it the firmware builds and runs as before, with USB uploads only.
+
 5. Connect the ESP32-S3 via the **right USB-C port** (labeled USB on the board). This port uses native USB and handles bootloader mode automatically — no button pressing required for uploads or reboots. The left port (UART) requires holding BOOT then pressing RESET to enter download mode.
 6. Build and upload:
 
@@ -149,6 +159,20 @@ If water drips from the black valve body itself (not from a fitting), the intern
    pio run --target upload
    ```
 7. Open a browser to the ESP32's IP address (printed on serial at 115200 baud).
+
+### Over-the-air updates
+
+Once a build with `OTA_PASSWORD` has been flashed over USB, later updates go over WiFi,
+so the enclosure can stay closed. Build as usual (`pio run`), then send the image with
+`espota.py`, which ships with the ESP32 Arduino core:
+
+```text
+python3 ~/.platformio/packages/framework-arduinoespressif32/tools/espota.py \
+  -i <controller IP or irrigation.local> -a '<OTA_PASSWORD>' -f .pio/build/esp32/firmware.bin
+```
+
+The controller switches every valve off when an update starts, and reboots into the
+new firmware when it ends. Settings and logs are kept, as with a USB flash.
 
 ## Web UI
 
@@ -265,6 +289,20 @@ on some other page — or a link prefetcher, or a crawler — from actuating a v
 Parameters still travel in the query string either way, so `POST /relay?id=0&state=1`
 needs no request body.
 
+**Every `POST` must carry an `X-Irrigation` header** (any value); without it the
+controller answers 403. A web page on another site can send a plain `POST` to the
+controller without asking (the browser only hides the reply), but it cannot add a
+custom header without the browser first asking the controller's permission (a CORS
+preflight), which the controller never gives. The built-in web UI sends the header, and
+so should scripts and home-automation clients:
+
+```text
+curl -X POST -H 'X-Irrigation: 1' 'http://<controller>/runprogram?id=0'
+```
+
+`GET` responses carry `Access-Control-Allow-Origin: *` so a dashboard on another host
+(such as `irrigation-widget.html`) can read `/config` and `/temp`.
+
 ### Read (GET)
 
 | Endpoint         | Params                              | Description                                                                                       |
@@ -276,7 +314,6 @@ needs no request body.
 | `/weatherlog`    | —                                   | Last 7 weather fetches, newest first, successes and failures                                      |
 | `/temp`          | —                                   | Current chip die temperature as `{"c": 52.3, "f": 126.1}`                                         |
 | `/temphistory`   | `secs` (default 604800)             | Temperature samples at 10-min intervals — up to 144 for 24 h, up to 1008 for 7 days               |
-| `/flowcal/stop`  | —                                   | Returns `{"pulses": N}` — the value to use as pulses/gallon. Reads the counter; does not stop it  |
 
 ### Write (POST)
 
@@ -290,11 +327,12 @@ needs no request body.
 | `/setprogram`         | `id`, `en`, `h`, `m`, `days`                  | Program enable, time and day mask (bit 0 = Sunday)                                      |
 | `/setcoolpct`         | `pct`                                         | Cool-day watering percentage, 10–90                                                     |
 | `/sethotpct`          | `pct`                                         | Hot-day watering percentage, 100–200                                                    |
-| `/setweatherconds`    | `htf`, `hwk`, `hof`, `ctf`, `ccp`, `cpx`      | Hot/cool thresholds: temp °F, wind kph, override °F, cool °F, cloud %, precip ×10 mm    |
+| `/setweatherconds`    | `htf`, `hwk`, `hof`, `ctf`, `ccp`, `cpx`, `rsk`, `fsk` | Hot/cool thresholds: temp °F, wind kph, override °F, cool °F, cloud %, precip ×10 mm; skips: `rsk` rain mm (0–50), `fsk` frost °F (0–50), 0 = off |
 | `/fetchweather`       | —                                             | Trigger an immediate weather fetch on the background task                               |
 | `/pushcl`             | `e` (URL-encoded JSON)                        | Append a change-log entry                                                               |
 | `/clearcl`            | `confirm=1`                                   | Erase the change log. Without `confirm=1` returns 400 — it is destructive                |
 | `/flowcal/start`      | —                                             | Zero the pulse counter before filling the calibration jug                               |
+| `/flowcal/stop`       | —                                             | Returns `{"pulses": N}` — the value to use as pulses/gallon. Reads the counter; does not stop it. `GET` before 1.3.0 |
 | `/setflow`            | `pin`, `ppg`                                  | Flow sensor GPIO pin and pulses-per-gallon                                              |
 | `/setflowthresh`      | `pct`                                         | Low-flow alarm threshold, 10–99; default 75                                             |
 | `/dismissflowalarm`   | —                                             | Hide the current low-flow banner until a fresh alarm occurs                             |
@@ -308,7 +346,14 @@ needs no request body.
 | `activeEnd`    | Unix time the active run ends, or `0` — drives the countdown on the zone badge      |
 | `queued`       | Zone indices waiting, in order                                                      |
 | `chipF`        | Chip die temperature in °F                                                          |
-| `weatherScale` | Active watering percentage, 100 unless the day read hot or cool                     |
+| `weatherScale` | Active watering percentage, 100 unless the day read hot or cool; `0` on a skip day  |
+| `weatherSkip`  | `none`, `rain` or `freeze`: why today's scheduled runs are skipped                  |
+| `rainSkipMm` / `freezeSkipF` | Skip thresholds (0 = off)                                             |
+| `fcMaxF` / `fcMinF` / `fcPrecipMm` | Forecast behind the current adjustment (newest successful fetch); `fcMinF` absent until a 1.3.0 fetch |
+| `lastWeatherFetch` | Unix time of the newest successful weather fetch                                |
+| `nextRun`      | Unix time of the next scheduled program run that waters a zone, `0` if none this week (weather skips are not predicted) |
+| `bootEpoch`    | Unix time of the last restart (`0` until the clock first syncs)                     |
+| `ota`          | `true` when this build accepts over-the-air updates                                 |
 | `zones[].enabled` | `false` when the zone's power switch is off — durations are retained             |
 | `zfBase` / `zfCnt` | Per-zone flow baseline (gal/min ×100) and how many learning runs have landed    |
 
@@ -356,6 +401,10 @@ arranged to end up with the water off:
 - **NTP unavailable** — schedules pause rather than firing at the wrong time, and
   resume automatically once the clock syncs, however late that is.
 - **Run length** — capped at `MAX_RELAY_SECS` (8 h) after weather scaling, not before.
+- **Weather fetch fails** — a forecast is used for 24 hours at most. If the morning
+  fetch fails, programs water at 100% rather than reusing yesterday's scale or skip.
+- **Over-the-air update** — every valve is switched off before the new firmware is
+  written; a failed upload leaves the old firmware running.
 
 ## Scheduling
 
@@ -375,6 +424,86 @@ writes on its next pass.
 A zone waters only when its power switch is on, the program's day mask includes today,
 **and** the zone's own day mask includes today.
 
+### Weather adjustment
+
+Two hours before the earliest enabled program, the controller fetches the day's
+forecast from [Open-Meteo](https://open-meteo.com/) (no API key) for the coordinates in
+`location.h`: high and low temperature, rain total, cloud cover and wind. It retries
+every 30 minutes for two hours if the fetch fails. The forecast then sets how much
+scheduled programs water that day:
+
+1. **Skip** (water nothing) if the forecast low is at or below the frost limit
+   (default 35 °F), or the forecast rain is at or above the rain limit (default 10 mm).
+   Frost is checked first: watering into a freezing drip line can split it. Set either
+   limit to 0 to turn that check off.
+2. **Hot day** (default 150%) if the high is above the hot temperature *and* the wind is
+   above the hot wind speed.
+3. **Cool day** (default 50%) if it rains more than the cool-day rain amount, or (unless
+   the high reaches the override temperature) the high is below the cool temperature or
+   the cloud cover is above the cool cloud cover.
+4. Otherwise 100%.
+
+All limits are on the ⚙ next to the weather badge. A skip shows as "Rain skip" or
+"Frost skip" beside the badge and in the weather log. Run Now still waters for the time you choose, and a manual
+program run waters at 100% on a skipped day.
+
+## Home Assistant
+
+The controller has no Home Assistant integration of its own; Home Assistant's built-in
+[RESTful](https://www.home-assistant.io/integrations/rest/) and
+[RESTful Command](https://www.home-assistant.io/integrations/rest_command/) integrations
+cover it. Read state from `/config` (one request a minute is plenty), and send commands
+as `POST`s with the `X-Irrigation` header:
+
+```yaml
+# configuration.yaml
+rest:
+  - resource: http://<controller>/config
+    scan_interval: 60
+    sensor:
+      - name: Irrigation active zone
+        value_template: "{{ value_json.activeZone }}"   # -1 when idle
+      - name: Irrigation weather skip
+        value_template: "{{ value_json.weatherSkip | default('none') }}"
+      - name: Irrigation next run
+        device_class: timestamp
+        value_template: >-
+          {{ as_datetime(value_json.nextRun) if value_json.nextRun | default(0) | int > 0 else none }}
+    binary_sensor:
+      - name: Irrigation watering
+        device_class: running
+        value_template: "{{ value_json.activeZone | int(-1) >= 0 }}"
+
+rest_command:
+  irrigation_all_off:
+    url: http://<controller>/alloff
+    method: POST
+    headers: {X-Irrigation: "1"}
+  irrigation_run_program:        # data: id (0 = first program)
+    url: "http://<controller>/runprogram?id={{ id | int(0) }}"
+    method: POST
+    headers: {X-Irrigation: "1"}
+  irrigation_run_zone:           # data: zone (0-based), secs
+    url: "http://<controller>/relay?id={{ zone | int(0) }}&state=1&secs={{ secs | int(300) }}"
+    method: POST
+    headers: {X-Irrigation: "1"}
+```
+
+Call a command from a dashboard button or an automation as the action
+`rest_command.irrigation_all_off`.
+
+## Tests
+
+The weather decision and the next-run calculation live in `src/rules.h`, which has no
+Arduino dependencies, and have desktop unit tests:
+
+```text
+tests/host/run.sh
+```
+
+It needs any C++17 compiler. The rest of the firmware still needs checking on the
+device itself.
+
 ## File Structure
 
 ```text
@@ -384,12 +513,14 @@ irrigation_control/
 ├── irrigation-widget.html    # Standalone desktop widget (reads /config and /temp)
 ├── src/
 │   ├── main.cpp              # All firmware + embedded HTML UI
+│   ├── rules.h               # Weather decision and next-run logic (no Arduino deps)
 │   ├── secrets.h             # WiFi credentials (gitignored)
 │   ├── secrets.h.example
 │   ├── location.h            # Latitude/longitude for weather (gitignored)
 │   └── location.h.example
 ├── stl/                      # 3D-printable enclosure parts
 ├── pics/                     # README screenshots and BOM thumbnails
+├── tests/host/               # Desktop unit tests for src/rules.h (run.sh)
 └── README.md
 ```
 

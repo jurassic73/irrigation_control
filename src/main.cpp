@@ -9,10 +9,22 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
+#include <ArduinoOTA.h>
 #include "secrets.h"
 #include "location.h"
+#include "rules.h"
 
-#define FW_VERSION        "1.2.1"
+// Over-the-air updates are on when src/secrets.h defines OTA_PASSWORD.
+#ifdef OTA_PASSWORD
+  #define OTA_ENABLED 1
+#else
+  #define OTA_ENABLED 0
+#endif
+#ifndef OTA_HOSTNAME
+  #define OTA_HOSTNAME "irrigation"   // mDNS name: irrigation.local
+#endif
+
+#define FW_VERSION        "1.3.0"
 
 #define LED_PIN      48
 #define LED_COUNT     1
@@ -31,7 +43,6 @@ static const char* TZ_PACIFIC = "PST8PDT,M3.2.0,M11.1.0";
 uint8_t relayPins[NUM_ZONES]      = {4, 5, 6, 7, 15};
 char    relayNames[NUM_ZONES][32] = {"Zone 1","Zone 2","Zone 3","Zone 4","Zone 5"};
 
-struct WateringProgram { bool enabled; uint8_t hour, minute, days; };
 const char* PROG_NAMES[NUM_PROGRAMS] = {"Morning", "Afternoon"};
 WateringProgram programs[NUM_PROGRAMS] = {
   {true,  5, 30, 0x7F},
@@ -78,13 +89,17 @@ unsigned long lastTempSample = 0;
 
 uint8_t coolDayPct    = 50;   // % to water on cool/overcast days (persisted)
 uint8_t hotDayPct     = 150;  // % to water on hot/windy days (persisted)
-uint8_t weatherScale  = 100;  // active scale factor — RAM only, resets to 100 on reboot
+uint8_t weatherScale  = 100;  // active scale factor; 0 = scheduled runs skipped (persisted with its fetch time)
 uint8_t hotTempF      = 90;   // hot-day min temp threshold °F (persisted)
 uint8_t hotWindKph    = 24;   // hot-day min wind threshold kph (persisted)
 uint8_t hotOverrideF  = 85;   // at/above this temp, cloud/low-temp can't force a cool day (persisted)
 uint8_t coolTempF     = 65;   // cool-day max temp threshold °F (persisted)
 uint8_t coolCloudPct  = 80;   // cool-day min cloud cover % (persisted)
 uint8_t coolPrecipX10 = 25;   // cool-day min precip ×10 mm (25 = 2.5 mm) (persisted)
+uint8_t rainSkipMm    = 10;   // skip scheduled runs when forecast rain >= this, mm; 0 = off (persisted)
+uint8_t freezeSkipF   = 35;   // skip scheduled runs when forecast low <= this, °F; 0 = off (persisted)
+uint8_t weatherSkip   = WSKIP_NONE;  // why today's runs are skipped (persisted with weatherScale)
+time_t  bootEpoch     = 0;    // wall-clock time of this boot, set once NTP is valid
 time_t  lastWeatherFetch = 0;
 time_t  lastWeatherAttempt = 0;
 volatile bool weatherFetchActive = false;
@@ -112,7 +127,10 @@ uint8_t  zoneFlowAlarmDismissed         = 0;   // bitmask: bit i = alarm dismiss
 uint8_t  flowAlarmThreshPct             = 75;  // alarm when flow < this % of baseline
 
 #define WEATHER_LOG_MAX 7
-struct WeatherLogEntry { time_t t; float maxF, precip, cloud, wind; uint8_t scale; bool ok; int16_t errCode; bool manual; };
+// Layout before 1.3.0, kept only to convert an old /wlog.bin instead of dropping it.
+struct WeatherLogEntryV1 { time_t t; float maxF, precip, cloud, wind; uint8_t scale; bool ok; int16_t errCode; bool manual; };
+// minF is NAN when unknown (entries converted from 1.2.x); skip is a WSKIP_* reason.
+struct WeatherLogEntry { time_t t; float maxF, precip, cloud, wind; uint8_t scale; bool ok; int16_t errCode; bool manual; float minF; uint8_t skip; };
 WeatherLogEntry wLog[WEATHER_LOG_MAX];
 int wLogCount = 0, wLogHead = 0;
 
@@ -214,7 +232,25 @@ void loadLogs() {
 
   loadBin("/hist.bin", &histHead, sizeof(histHead), &histCount, sizeof(histCount), history, sizeof(history));
   loadBin("/temp.bin", &tempHistHead, sizeof(tempHistHead), &tempHistCount, sizeof(tempHistCount), tempHist, sizeof(tempHist));
-  loadBin("/wlog.bin", &wLogHead, sizeof(wLogHead), &wLogCount, sizeof(wLogCount), wLog, sizeof(wLog));
+  { // A 1.2.x /wlog.bin has no forecast low or skip reason: convert it, keep the week.
+    const size_t v1Size = sizeof(wLogHead) + sizeof(wLogCount) + sizeof(WeatherLogEntryV1) * WEATHER_LOG_MAX;
+    File f = LittleFS.open("/wlog.bin", "r");
+    if (f && f.size() == v1Size) {
+      static WeatherLogEntryV1 old[WEATHER_LOG_MAX];
+      f.read((uint8_t*)&wLogHead,  sizeof(wLogHead));
+      f.read((uint8_t*)&wLogCount, sizeof(wLogCount));
+      f.read((uint8_t*)old,        sizeof(old));
+      f.close();
+      for (int i = 0; i < WEATHER_LOG_MAX; i++)
+        wLog[i] = {old[i].t, old[i].maxF, old[i].precip, old[i].cloud, old[i].wind, old[i].scale,
+                   old[i].ok, old[i].errCode, old[i].manual, NAN, WSKIP_NONE};
+      Serial.println("loadLogs: converted the 1.2.x weather log");
+      markDirty(DIRTY_WLOG);
+    } else {
+      if (f) f.close();
+      loadBin("/wlog.bin", &wLogHead, sizeof(wLogHead), &wLogCount, sizeof(wLogCount), wLog, sizeof(wLog));
+    }
+  }
 
   // loadBin only validates file size, so head/count still come straight off flash.
   // A corrupt-but-right-sized file would otherwise index out of bounds: purgeHistory
@@ -260,9 +296,12 @@ void loadLogs() {
   { File f = LittleFS.open("/clog.json", "r"); if (f) { clJson = f.readString(); f.close(); } }
 }
 
-void pushWeatherLog(time_t t, float maxF, float precip, float cloud, float wind, uint8_t scale, bool ok, int16_t errCode = 0, bool manual = false) {
+// w and d are the forecast and decision of a successful fetch; null/unused on failure.
+void pushWeatherLog(time_t t, bool ok, int16_t errCode, bool manual,
+                    const WeatherInputs* w = nullptr, WeatherDecision d = {0, WSKIP_NONE}) {
   int idx = (wLogHead + wLogCount) % WEATHER_LOG_MAX;
-  wLog[idx] = {t, maxF, precip, cloud, wind, scale, ok, errCode, manual};
+  wLog[idx] = {t, w ? w->maxF : 0, w ? w->precipMm : 0, w ? w->cloudPct : 0, w ? w->windKph : 0,
+               d.scale, ok, errCode, manual, w ? w->minF : NAN, d.skip};
   if (wLogCount < WEATHER_LOG_MAX) wLogCount++;
   else wLogHead = (wLogHead + 1) % WEATHER_LOG_MAX;
   markDirty(DIRTY_WLOG);
@@ -495,8 +534,11 @@ void loadConfig() {
   coolTempF       = prefs.getUChar("wCTF",  65);
   coolCloudPct    = prefs.getUChar("wCCP",  80);
   coolPrecipX10   = prefs.getUChar("wCPX",  25);
+  rainSkipMm      = prefs.getUChar("wRSk",  10);
+  freezeSkipF     = prefs.getUChar("wFSk",  35);
   lastWeatherFetch    = (time_t)prefs.getULong("wFetch",   0);
-  weatherScale        = prefs.getUChar("wScale", 100);  // validated against the fetch date once time is known
+  weatherScale        = prefs.getUChar("wScale", 100);  // validated against the fetch time once time is known
+  weatherSkip         = prefs.getUChar("wSkip",  WSKIP_NONE);
   flowPin             = prefs.getUChar("flowPin", 16);
   flowPulsesPerGallon = prefs.getULong("flowPPG",  0);
   zoneFlowAlarmBits   = prefs.getUChar("zfAlarm",  0);
@@ -549,8 +591,11 @@ void saveConfig() {
   prefs.putUChar("wCTF",   coolTempF);
   prefs.putUChar("wCCP",   coolCloudPct);
   prefs.putUChar("wCPX",   coolPrecipX10);
+  prefs.putUChar("wRSk",   rainSkipMm);
+  prefs.putUChar("wFSk",   freezeSkipF);
   prefs.putULong("wFetch",   (unsigned long)lastWeatherFetch);
   prefs.putUChar("wScale",   weatherScale);
+  prefs.putUChar("wSkip",    weatherSkip);
   prefs.putUChar("flowPin",  flowPin);
   prefs.putULong("flowPPG",  flowPulsesPerGallon);
   prefs.putUChar("zfAlarm",  zoneFlowAlarmBits);
@@ -585,38 +630,31 @@ static void flushDirty() {
 
 // ── Weather ───────────────────────────────────────────────────────────────────
 
-// Targeted write of just the two weather-state keys — avoids a full saveConfig()
+// Targeted write of just the weather-state keys — avoids a full saveConfig()
 // (~60 NVS keys) from the weather task on every successful fetch.
 static void persistWeatherState() {
   if (prefsMux) xSemaphoreTake(prefsMux, portMAX_DELAY);
   Preferences p; p.begin("irr", false);
   p.putULong("wFetch", (unsigned long)lastWeatherFetch);
   p.putUChar("wScale", weatherScale);
+  p.putUChar("wSkip",  weatherSkip);
   p.end();
   if (prefsMux) xSemaphoreGive(prefsMux);
 }
 
-// weatherScale is persisted so a reboot part-way through a hot/cool day keeps that
-// day's adjustment — the daily fetch window may already have passed, so there would
-// be no chance to recompute it. But the value must be discarded once the date rolls
-// over, otherwise yesterday's scale silently applies to today's programs.
-// Requires valid time; call only once timeValid is set.
-void expireStaleWeatherScale() {
-  if (weatherScale == 100) return;
-  if (lastWeatherFetch == 0) {
-    Serial.printf("Weather: discarding %d%% scale with no recorded fetch\n", weatherScale);
-    weatherScale = 100; persistWeatherState(); return;
-  }
+// weatherScale and weatherSkip are persisted so a reboot part-way through a day keeps
+// that day's adjustment: the daily fetch window may already have passed, so there
+// would be no chance to recompute it. They must not outlive their forecast, though,
+// or a failed fetch would silently apply yesterday's scale (or skip) to today:
+// checkSchedules() calls this before every run, see WEATHER_VALID_SECS.
+// Requires valid time. Returns true if it discarded a stale adjustment.
+bool expireStaleWeatherScale() {
+  if (weatherScale == 100 && weatherSkip == WSKIP_NONE) return false;
   time_t now; time(&now);
-  struct tm nowTm{}, fetchTm{};
-  localtime_r(&now, &nowTm);
-  localtime_r(&lastWeatherFetch, &fetchTm);
-  if (nowTm.tm_year != fetchTm.tm_year || nowTm.tm_yday != fetchTm.tm_yday) {
-    Serial.printf("Weather: discarding stale %d%% scale from a previous day\n", weatherScale);
-    weatherScale = 100; persistWeatherState();
-  } else {
-    Serial.printf("Weather: restored %d%% scale from today's fetch\n", weatherScale);
-  }
+  if (!weatherIsStale(now, lastWeatherFetch)) return false;
+  Serial.printf("Weather: discarding stale %d%% scale (skip: %s)\n", weatherScale, skipName(weatherSkip));
+  weatherScale = 100; weatherSkip = WSKIP_NONE; persistWeatherState();
+  return true;
 }
 
 void fetchWeather(bool manual = false) {
@@ -625,7 +663,7 @@ void fetchWeather(bool manual = false) {
   lastWeatherAttempt = now;
   String url = String("https://api.open-meteo.com/v1/forecast?latitude=") +
                String(WEATHER_LAT, 4) + "&longitude=" + String(WEATHER_LON, 4) +
-               "&daily=temperature_2m_max,precipitation_sum,cloud_cover_mean,wind_speed_10m_max"
+               "&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,cloud_cover_mean,wind_speed_10m_max"
                "&forecast_days=1&timezone=America%2FLos_Angeles";
   int code = 0;
   String body;
@@ -665,35 +703,38 @@ void fetchWeather(bool manual = false) {
   }
   if (code != 200) {
     Serial.printf("Weather fetch failed after all attempts: code=%d\n", code);
-    pushWeatherLog(now,0,0,0,0,0,false,(int16_t)code,manual);
+    pushWeatherLog(now, false, (int16_t)code, manual);
     weatherFetchActive = false; return;
   }
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, body);
-  if (err) { Serial.printf("Weather JSON error: %s\n", err.c_str()); pushWeatherLog(now,0,0,0,0,0,false,-2,manual); weatherFetchActive = false; return; }
+  if (err) { Serial.printf("Weather JSON error: %s\n", err.c_str()); pushWeatherLog(now, false, -2, manual); weatherFetchActive = false; return; }
   JsonObject daily = doc["daily"];
   if (daily.isNull() || !daily["temperature_2m_max"].is<JsonArray>() ||
       daily["temperature_2m_max"].as<JsonArray>().size() == 0) {
     Serial.println("Weather JSON: unexpected structure");
-    pushWeatherLog(now,0,0,0,0,0,false,-2,manual);
+    pushWeatherLog(now, false, -2, manual);
     weatherFetchActive = false; return;
   }
-  float maxC  = daily["temperature_2m_max"][0].as<float>();
-  float precip= daily["precipitation_sum"][0]  | 0.0f;
-  float cloud = daily["cloud_cover_mean"][0]   | 0.0f;
-  float windK = daily["wind_speed_10m_max"][0] | 0.0f;
-  float maxF  = maxC * 9.0f / 5.0f + 32.0f;
-  // A hot + windy day wins above all (even rain). Otherwise actual rain always counts as
-  // cool; cloud cover / low temp only count when not hot enough to override (>= hotOverrideF).
-  bool hot      = (maxF > (float)hotTempF) && (windK > (float)hotWindKph);
-  bool rained   = (precip > coolPrecipX10 / 10.0f);
-  bool override_= (maxF >= (float)hotOverrideF);
-  bool cool     = !hot && (rained || (!override_ && ((maxF < (float)coolTempF) || (cloud > (float)coolCloudPct))));
-  weatherScale = hot ? hotDayPct : (cool ? coolDayPct : 100);
+  WeatherInputs w;
+  w.maxF     = daily["temperature_2m_max"][0].as<float>() * 9.0f / 5.0f + 32.0f;
+  float minC = daily["temperature_2m_min"][0] | NAN;
+  w.minF     = isnan(minC) ? NAN : minC * 9.0f / 5.0f + 32.0f;
+  w.precipMm = daily["precipitation_sum"][0]  | 0.0f;
+  w.cloudPct = daily["cloud_cover_mean"][0]   | 0.0f;
+  w.windKph  = daily["wind_speed_10m_max"][0] | 0.0f;
+  WeatherRules rules = {coolDayPct, hotDayPct, hotTempF, hotWindKph, hotOverrideF,
+                        coolTempF, coolCloudPct, coolPrecipX10, rainSkipMm, freezeSkipF};
+  WeatherDecision dec = decideWatering(w, rules);
+  // Fetch time first: checkSchedules() discards an adjustment whose fetch looks stale
+  // and must never see the new scale paired with yesterday's fetch time.
   lastWeatherFetch = now;
+  weatherScale = dec.scale;
+  weatherSkip  = dec.skip;
   persistWeatherState();
-  pushWeatherLog(now, maxF, precip, cloud, windK, weatherScale, true, 0, manual);
-  Serial.printf("Weather: %.1f°F %.1fmm %.0f%% cloud %.1fkph wind → scale %d%%\n", maxF, precip, cloud, windK, weatherScale);
+  pushWeatherLog(now, true, 0, manual, &w, dec);
+  Serial.printf("Weather: high %.1f°F low %.1f°F %.1fmm %.0f%% cloud %.1fkph wind → scale %d%% (skip: %s)\n",
+                w.maxF, w.minF, w.precipMm, w.cloudPct, w.windKph, dec.scale, skipName(dec.skip));
   weatherFetchActive = false;
 }
 
@@ -702,8 +743,11 @@ void fetchWeather(bool manual = false) {
 // Apply the active weather scale to a configured zone duration. Clamped to
 // MAX_RELAY_SECS at the top: hotDayPct can reach 200%, which would otherwise push
 // a long zone past the hard per-run cap that the HTTP inputs enforce.
+// A scale of 0 is a weather skip. checkSchedules() queues nothing then, so only a
+// manual program run gets here, and a person asking for water gets 100%.
 static uint32_t scaledDuration(uint16_t baseSecs) {
-  uint32_t d = (uint32_t)baseSecs * weatherScale / 100;
+  uint32_t scale = weatherScale ? weatherScale : 100;
+  uint32_t d = (uint32_t)baseSecs * scale / 100;
   if (d < 1) d = 1;
   if (d > MAX_RELAY_SECS) d = MAX_RELAY_SECS;
   return d;
@@ -711,6 +755,7 @@ static uint32_t scaledDuration(uint16_t baseSecs) {
 
 void checkSchedules() {
   if (!timeValid) return;
+  expireStaleWeatherScale();
   static const char* DOW[] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
   time_t now; struct tm ti;
   time(&now); localtime_r(&now, &ti);
@@ -728,6 +773,11 @@ void checkSchedules() {
     if (!(p.days & (1 << ti.tm_wday))) {
       Serial.printf("Program %d (%s): due now but skipped — %s not in program days (mask 0x%02X)\n",
                     pr, PROG_NAMES[pr], DOW[ti.tm_wday], p.days);
+      continue;
+    }
+    if (weatherSkip != WSKIP_NONE) {
+      Serial.printf("Program %d (%s): due now but skipped — %s in today's forecast\n",
+                    pr, PROG_NAMES[pr], weatherSkip == WSKIP_FREEZE ? "frost" : "rain");
       continue;
     }
     int n = 0, configured = 0, switchedOff = 0;
@@ -1138,6 +1188,7 @@ body.color .wcond-row input{background:#171717;border-color:#606060;color:#e5e5e
       <input type="number" class="weather-pct" id="hot-pct-input" min="100" max="200" value="150" onchange="saveHotPct()">
       <span>%</span>
     </div>
+    <span id="weather-skip" onclick="openWeatherLog()" style="display:none;cursor:pointer;font-size:.75rem;color:#a78bfa;white-space:nowrap"></span>
     <span onclick="openWeatherConds()" title="Edit conditions" style="cursor:pointer;color:#64748b;font-size:.9rem;flex-shrink:0;padding:6px;margin:-6px;display:inline-flex;align-items:center;line-height:1">&#9881;</span>
   </span>
   <button class="log-trigger" onclick="openFlowCal()">&#128167; Flow Cal</button>
@@ -1238,6 +1289,13 @@ body.color .wcond-row input{background:#171717;border-color:#606060;color:#e5e5e
       <div class="wcond-row"><label>Temp above</label><input type="number" id="wcond-htf" min="50" max="120" value="90"><span>&#176;F</span></div>
       <div class="wcond-row"><label>Wind above</label><input type="number" id="wcond-hwk" min="0" max="80" value="24"><span>kph</span></div>
     </div>
+    <hr class="wcond-sep">
+    <div class="wcond-section">
+      <div class="wcond-head cool">&#9940; Skip scheduled runs</div>
+      <div class="wcond-note">Wins over everything above. Run Now still waters. 0 turns a check off.</div>
+      <div class="wcond-row"><label>Rain forecast at least</label><input type="number" id="wcond-rsk" min="0" max="50" value="10"><span>mm</span></div>
+      <div class="wcond-row"><label>Low forecast at most</label><input type="number" id="wcond-fsk" min="0" max="50" value="35"><span>&#176;F</span></div>
+    </div>
     <div class="modal-btns">
       <button class="mbtn sbtn" onclick="saveWeatherConds()">Save</button>
       <button class="mbtn mbtn-cancel" onclick="closeWeatherConds()">Cancel</button>
@@ -1271,7 +1329,7 @@ body.color .wcond-row input{background:#171717;border-color:#606060;color:#e5e5e
 <script>
 let programs=[],zones=[],activeZone=-1,activeEnd=0,queued=[],tzSec=0,editing=new Set(),expanded=new Set();
 let flowConfig={pin:16,ppg:0,alarm:0,threshPct:75,zfBase:[],zfCnt:[]};
-let weatherConds={hotTempF:90,hotWindKph:24,hotOverrideF:85,coolTempF:65,coolCloudPct:80,coolPrecipX10:25};
+let weatherConds={hotTempF:90,hotWindKph:24,hotOverrideF:85,coolTempF:65,coolCloudPct:80,coolPrecipX10:25,rainSkipMm:10,freezeSkipF:35};
 let fcalRunning=false;
 const DAYS=['S','M','T','W','T','F','S'];
 
@@ -1293,7 +1351,8 @@ async function fetchConfig(){
     if(d.uptime!=null) document.getElementById('uptime').textContent='Uptime: '+fmtUptime(d.uptime);
     if(d.chipF!=null) document.getElementById('chip-temp').textContent='🌡 ESP32: '+d.chipF.toFixed(1)+'°F';
     renderWeather(d.weatherScale??100, d.coolDayPct??50, d.hotDayPct??150, d.lastWeatherFetch??0,
-      {hotTempF:d.hotTempF??90,hotWindKph:d.hotWindKph??24,hotOverrideF:d.hotOverrideF??85,coolTempF:d.coolTempF??65,coolCloudPct:d.coolCloudPct??80,coolPrecipX10:d.coolPrecipX10??25});
+      {hotTempF:d.hotTempF??90,hotWindKph:d.hotWindKph??24,hotOverrideF:d.hotOverrideF??85,coolTempF:d.coolTempF??65,coolCloudPct:d.coolCloudPct??80,coolPrecipX10:d.coolPrecipX10??25,
+       rainSkipMm:d.rainSkipMm??10,freezeSkipF:d.freezeSkipF??35}, d.weatherSkip||'none');
     flowConfig={pin:d.flowPin??16, ppg:d.flowPPG??0, alarm:d.flowAlarm??0,
                 dismissed:d.flowAlarmDismissed??0,
                 threshPct:d.flowThreshPct??75, zfBase:d.zfBase||[], zfCnt:d.zfCnt||[]};
@@ -1304,8 +1363,14 @@ async function fetchConfig(){
   }catch(e){console.error('fetchConfig:',e);}
 }
 
-function renderWeather(scale, coolPct, hotPct, lastFetch, conds){
+function renderWeather(scale, coolPct, hotPct, lastFetch, conds, skip){
   const badge=document.getElementById('weather-badge');
+  const sk=document.getElementById('weather-skip');
+  if(sk){
+    const txt=skip==='rain'?'&#9748; Rain skip':skip==='freeze'?'&#10052; Frost skip':'';
+    sk.innerHTML=txt; sk.style.display=txt?'':'none';
+    sk.title=txt?"Today's scheduled runs are skipped ("+(skip==='rain'?'rain':'frost')+' in the forecast). Tap for the weather log.':'';
+  }
   const dot=document.getElementById('weather-dot');
   const ci=document.getElementById('cool-pct-input');
   const hi=document.getElementById('hot-pct-input');
@@ -1355,6 +1420,8 @@ function openWeatherConds(){
   document.getElementById('wcond-hof').value=weatherConds.hotOverrideF;
   document.getElementById('wcond-htf').value=weatherConds.hotTempF;
   document.getElementById('wcond-hwk').value=weatherConds.hotWindKph;
+  document.getElementById('wcond-rsk').value=weatherConds.rainSkipMm;
+  document.getElementById('wcond-fsk').value=weatherConds.freezeSkipF;
   document.getElementById('wcond-ov').style.display='flex';
 }
 function closeWeatherConds(){document.getElementById('wcond-ov').style.display='none';}
@@ -1365,14 +1432,17 @@ async function saveWeatherConds(){
   const hof=parseInt(document.getElementById('wcond-hof').value);
   const htf=parseInt(document.getElementById('wcond-htf').value);
   const hwk=parseInt(document.getElementById('wcond-hwk').value);
-  if([ctf,ccp,hof,htf,hwk].some(isNaN)||isNaN(cpxF))return;
-  if(ctf<30||ctf>90||ccp<10||ccp>100||cpxF<0||cpxF>9.9||hof<50||hof>120||htf<50||htf>120||hwk<0||hwk>80)return;
+  const rsk=parseInt(document.getElementById('wcond-rsk').value);
+  const fsk=parseInt(document.getElementById('wcond-fsk').value);
+  if([ctf,ccp,hof,htf,hwk,rsk,fsk].some(isNaN)||isNaN(cpxF))return;
+  if(ctf<30||ctf>90||ccp<10||ccp>100||cpxF<0||cpxF>9.9||hof<50||hof>120||htf<50||htf>120||hwk<0||hwk>80||rsk<0||rsk>50||fsk<0||fsk>50)return;
   const cpx=Math.round(cpxF*10);
   const old={...weatherConds};
-  const changed=ctf!==old.coolTempF||ccp!==old.coolCloudPct||cpx!==old.coolPrecipX10||hof!==old.hotOverrideF||htf!==old.hotTempF||hwk!==old.hotWindKph;
-  if(changed) pushCL({type:'weatherCond',old,val:{coolTempF:ctf,coolCloudPct:ccp,coolPrecipX10:cpx,hotOverrideF:hof,hotTempF:htf,hotWindKph:hwk}});
-  weatherConds={coolTempF:ctf,coolCloudPct:ccp,coolPrecipX10:cpx,hotOverrideF:hof,hotTempF:htf,hotWindKph:hwk};
-  await post('/setweatherconds?htf='+htf+'&hwk='+hwk+'&hof='+hof+'&ctf='+ctf+'&ccp='+ccp+'&cpx='+cpx);
+  const changed=ctf!==old.coolTempF||ccp!==old.coolCloudPct||cpx!==old.coolPrecipX10||hof!==old.hotOverrideF||htf!==old.hotTempF||hwk!==old.hotWindKph||rsk!==old.rainSkipMm||fsk!==old.freezeSkipF;
+  const val={coolTempF:ctf,coolCloudPct:ccp,coolPrecipX10:cpx,hotOverrideF:hof,hotTempF:htf,hotWindKph:hwk,rainSkipMm:rsk,freezeSkipF:fsk};
+  if(changed) pushCL({type:'weatherCond',old,val});
+  weatherConds=val;
+  await post('/setweatherconds?htf='+htf+'&hwk='+hwk+'&hof='+hof+'&ctf='+ctf+'&ccp='+ccp+'&cpx='+cpx+'&rsk='+rsk+'&fsk='+fsk);
   closeWeatherConds();
 }
 
@@ -1396,7 +1466,9 @@ setInterval(tickClock,1000);
 
 // Mutating endpoints are POST-only, so a cross-site <img>/prefetch/crawler GET
 // cannot actuate a valve or rewrite config. Query params still ride in the URL.
-function post(u){return fetch(u,{method:'POST'});}
+// The X-Irrigation header is required by the server: another site's page cannot
+// add it without a CORS preflight, which the server never approves.
+function post(u){return fetch(u,{method:'POST',headers:{'X-Irrigation':'1'}});}
 function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
 const CL_PROG=['Morning','Afternoon'];
 const CL_DOW=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
@@ -1816,12 +1888,12 @@ async function downloadLogs(){
     }
     function q(s){return'"'+String(s).replace(/\r?\n/g,' ').replace(/"/g,'""')+'"';}
     let csv='';
-    csv+='=== WEATHER LOG ===\r\nDate,Time,Type,Max Temp (F),Precip (mm),Cloud %,Wind (kph),Scale %,Status\r\n';
+    csv+='=== WEATHER LOG ===\r\nDate,Time,Type,Max Temp (F),Min Temp (F),Precip (mm),Cloud %,Wind (kph),Scale %,Skip,Status\r\n';
     wlog.forEach(e=>{
       const typ=e.manual?'Manual':'Auto';
-      if(e.ok)csv+=csvDate(e.t,false)+','+csvTime(e.t,false)+','+typ+','+e.maxF.toFixed(1)+','+e.precip.toFixed(1)+','+e.cloud+','+(e.wind!=null?e.wind.toFixed(1):'')+','+e.scale+',OK\r\n';
+      if(e.ok)csv+=csvDate(e.t,false)+','+csvTime(e.t,false)+','+typ+','+e.maxF.toFixed(1)+','+(e.minF!=null?e.minF.toFixed(1):'')+','+e.precip.toFixed(1)+','+e.cloud+','+(e.wind!=null?e.wind.toFixed(1):'')+','+e.scale+','+(e.skip&&e.skip!=='none'?e.skip:'')+',OK\r\n';
       else{const r=e.err===-1?'connect failed':e.err===-2?'JSON error':'HTTP '+e.err;
-        csv+=csvDate(e.t,false)+','+csvTime(e.t,false)+','+typ+',,,,,,'+q('Failed: '+r)+'\r\n';}
+        csv+=csvDate(e.t,false)+','+csvTime(e.t,false)+','+typ+',,,,,,,,'+q('Failed: '+r)+'\r\n';}
     });
     csv+='\r\n=== RUN HISTORY ===\r\nDate,Time,Zone,Duration,Water (gal),Trigger\r\n';
     if(hist.count)[...hist.history].reverse().forEach(e=>{
@@ -1865,8 +1937,9 @@ async function loadWeatherLog(){
     } else {
       html+='<div class="log-entry">'+
         '<div class="log-zone">'+ds+' '+ts+manBadge+'</div>'+
-        '<div style="font-size:.72rem;color:#94a3b8">'+e.maxF.toFixed(1)+'&#176;F &middot; '+e.precip.toFixed(1)+'mm &middot; '+e.cloud+'% cloud'+(e.wind!=null?' &middot; '+e.wind.toFixed(1)+'kph wind':'')+' </div>'+
-        '<div class="log-dur" style="color:'+(e.scale<100?'#a78bfa':e.scale>100?'#fb923c':'#22c55e')+'">'+e.scale+'% water</div>'+
+        '<div style="font-size:.72rem;color:#94a3b8">'+e.maxF.toFixed(1)+(e.minF!=null?'/'+e.minF.toFixed(0):'')+'&#176;F &middot; '+e.precip.toFixed(1)+'mm &middot; '+e.cloud+'% cloud'+(e.wind!=null?' &middot; '+e.wind.toFixed(1)+'kph wind':'')+' </div>'+
+        '<div class="log-dur" style="color:'+(e.scale<100?'#a78bfa':e.scale>100?'#fb923c':'#22c55e')+'">'+
+          (e.skip==='rain'?'Skip: rain':e.skip==='freeze'?'Skip: frost':e.scale+'% water')+'</div>'+
         '</div>';
     }
   });
@@ -1977,7 +2050,7 @@ async function stopFlowCal(silent){
   queued=queued.filter(z=>z!==zoneIdx);
   if(activeZone===zoneIdx)activeZone=-1;
   render();
-  const d=await fetch('/flowcal/stop').then(r=>r.json()).catch(()=>({pulses:0}));
+  const d=await post('/flowcal/stop').then(r=>r.json()).catch(()=>({pulses:0}));
   document.getElementById('fcal-start-btn').disabled=false;
   document.getElementById('fcal-stop-btn').disabled=true;
   if(!silent){
@@ -2197,7 +2270,7 @@ static String buildConfigJson() {
   time_t now; struct tm ti{};
   time(&now); localtime_r(&now, &ti);
   long tzs = ti.tm_isdst > 0 ? (-7L*3600L) : (-8L*3600L);
-  String j; j.reserve(1500);
+  String j; j.reserve(1900);
   // Snapshot the shared queue/active state under stateMux, then build the JSON
   // outside it — String concatenation allocates, which must not happen inside a
   // spinlock. Reading these unguarded could otherwise report a torn queue.
@@ -2239,6 +2312,22 @@ static String buildConfigJson() {
     j += "]}";
   }
   j += "],\"weatherScale\":" + String(weatherScale) + ",\"coolDayPct\":" + String(coolDayPct) + ",\"hotDayPct\":" + String(hotDayPct) + ",\"lastWeatherFetch\":" + String((long)lastWeatherFetch) + ",\"hotTempF\":" + String(hotTempF) + ",\"hotWindKph\":" + String(hotWindKph) + ",\"hotOverrideF\":" + String(hotOverrideF) + ",\"coolTempF\":" + String(coolTempF) + ",\"coolCloudPct\":" + String(coolCloudPct) + ",\"coolPrecipX10\":" + String(coolPrecipX10);
+  j += ",\"rainSkipMm\":" + String(rainSkipMm) + ",\"freezeSkipF\":" + String(freezeSkipF) +
+       ",\"weatherSkip\":\"" + skipName(weatherSkip) + "\"";
+  { // the forecast behind today's adjustment: the newest successful fetch
+    const WeatherLogEntry* fc = nullptr;
+    for (int i = wLogCount - 1; i >= 0 && !fc; i--) {
+      const WeatherLogEntry& e = wLog[(wLogHead + i) % WEATHER_LOG_MAX];
+      if (e.ok) fc = &e;
+    }
+    if (fc) {
+      j += ",\"fcMaxF\":" + String(fc->maxF, 1) + ",\"fcPrecipMm\":" + String(fc->precip, 1);
+      if (!isnan(fc->minF)) j += ",\"fcMinF\":" + String(fc->minF, 1);
+    }
+  }
+  time_t nextRun = timeValid ? nextScheduledRun(now, programs, zoneDuration, zoneDays, zoneEnabledBits) : 0;
+  j += ",\"nextRun\":" + String((long)nextRun) + ",\"bootEpoch\":" + String((long)bootEpoch) +
+       ",\"ota\":" + (OTA_ENABLED ? "true" : "false");
   // flow stats
   float galToday = 0, galWeek = 0;
   if (flowPulsesPerGallon > 0) {
@@ -2263,6 +2352,34 @@ static String buildConfigJson() {
   j += "]}";
   return j;
 }
+
+// ── Over-the-air updates ──────────────────────────────────────────────────────
+
+#if OTA_ENABLED
+static bool otaPausedWdt = false;
+
+// espota.py uploads here (README: Over-the-air updates). Started from loop() once
+// WiFi is up, because begin() binds the UDP port and mDNS name then.
+static void startOta() {
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.onStart([]() {
+    // The upload runs inside ArduinoOTA.handle() and blocks loop() for tens of
+    // seconds, so runQueue() could not stop a valve meanwhile: all off first. The
+    // loop watchdog is paused or it would reboot us halfway through the write.
+    allOffFn();
+    disableLoopWDT(); otaPausedWdt = true;
+    Serial.println("OTA: update started, all valves off");
+  });
+  ArduinoOTA.onEnd([]() { Serial.println("OTA: update written, rebooting"); });
+  ArduinoOTA.onError([](ota_error_t e) {
+    Serial.printf("OTA: failed (error %u)\n", (unsigned)e);
+    if (otaPausedWdt) { enableLoopWDT(); otaPausedWdt = false; }
+  });
+  ArduinoOTA.begin();
+  Serial.printf("OTA: ready as %s.local\n", OTA_HOSTNAME);
+}
+#endif
 
 // ── HTTP handlers + setup ─────────────────────────────────────────────────────
 
@@ -2305,7 +2422,11 @@ void setup() {
     if (ti.tm_year > 100) { timeValid = true; Serial.println("NTP sync OK"); }
     else Serial.println("NTP sync failed — schedules paused, loop() will retry");
   }
-  if (timeValid) expireStaleWeatherScale();
+  if (timeValid) {
+    time_t t; time(&t); bootEpoch = t - (time_t)(millis() / 1000);
+    if (!expireStaleWeatherScale() && (weatherScale != 100 || weatherSkip != WSKIP_NONE))
+      Serial.printf("Weather: restored %d%% scale (skip: %s) from the last fetch\n", weatherScale, skipName(weatherSkip));
+  }
   { time_t t; time(&t); addTempSample(t, temperatureRead()); lastTempSample = millis(); }
 
   server.on("/", HTTP_GET, [](AsyncWebServerRequest* req){
@@ -2368,6 +2489,8 @@ void setup() {
     if (req->hasParam("ctf"))  coolTempF     = (uint8_t)constrain(req->getParam("ctf")->value().toInt(),  30,  90);
     if (req->hasParam("ccp"))  coolCloudPct  = (uint8_t)constrain(req->getParam("ccp")->value().toInt(),  10, 100);
     if (req->hasParam("cpx"))  coolPrecipX10 = (uint8_t)constrain(req->getParam("cpx")->value().toInt(),   0,  99);
+    if (req->hasParam("rsk"))  rainSkipMm    = (uint8_t)constrain(req->getParam("rsk")->value().toInt(),   0,  50);
+    if (req->hasParam("fsk"))  freezeSkipF   = (uint8_t)constrain(req->getParam("fsk")->value().toInt(),   0,  50);
     markDirty(DIRTY_CONFIG);
     req->send(200, "text/plain", "ok");
   });
@@ -2385,6 +2508,8 @@ void setup() {
       WeatherLogEntry& e = wLog[idx];
       j += "{\"t\":" + String((long)e.t) + ",\"ok\":" + (e.ok ? "true" : "false") + ",\"manual\":" + (e.manual ? "true" : "false");
       if (e.ok) j += ",\"maxF\":" + String(e.maxF, 1) + ",\"precip\":" + String(e.precip, 1) + ",\"cloud\":" + String(e.cloud, 0) + ",\"scale\":" + String(e.scale);
+      if (e.ok && !isnan(e.minF)) j += ",\"minF\":" + String(e.minF, 1);
+      if (e.ok) j += ",\"skip\":\"" + String(skipName(e.skip)) + "\"";
       if (!e.ok) j += ",\"err\":" + String(e.errCode);
       j += "}";
     }
@@ -2599,7 +2724,8 @@ void setup() {
     req->send(200, "text/plain", "ok");
   });
 
-  server.on("/flowcal/stop", HTTP_GET, [](AsyncWebServerRequest* req){
+  // POST since 1.3.0: it ends a calibration, so a crawler or link preview must not trigger it.
+  server.on("/flowcal/stop", HTTP_POST, [](AsyncWebServerRequest* req){
     char buf[40];
     snprintf(buf, sizeof(buf), "{\"pulses\":%lu}", (unsigned long)readFlowPulses());
     req->send(200, "application/json", buf);
@@ -2649,6 +2775,20 @@ void setup() {
     req->send(200, "text/plain", "ok");
   });
 
+  // Cross-site request forgery guard. Every write is a POST, and it must carry an
+  // X-Irrigation header (any value). A page on another site can send a plain POST
+  // here without asking (the browser only hides the reply from it), but adding a
+  // custom header makes the browser ask first with a CORS preflight, which this
+  // server never approves. The web page, Home Assistant and curl all send it.
+  server.addMiddleware([](AsyncWebServerRequest* req, ArMiddlewareNext next) {
+    if (req->method() == HTTP_POST && !req->hasHeader("X-Irrigation")) {
+      req->send(403, "text/plain", "missing X-Irrigation header");
+      return;
+    }
+    next();
+  });
+
+  // Reads stay open to any origin: the start-page widget fetches /config and /temp.
   DefaultHeaders::Instance().addHeader("Access-Control-Allow-Origin", "*");
   server.begin();
   xTaskCreatePinnedToCore(weatherTaskFn, "weather", 16384, NULL, 1, &weatherTaskHandle, 1);
@@ -2667,6 +2807,11 @@ void loop() {
   unsigned long now_ms = millis();
   runQueue();
   bool wifiUp = (WiFi.status() == WL_CONNECTED);
+#if OTA_ENABLED
+  static bool otaStarted = false;
+  if (wifiUp && !otaStarted) { startOta(); otaStarted = true; }
+  if (otaStarted) ArduinoOTA.handle();
+#endif
 
   // SNTP keeps running in the background and often lands well after setup() gave up
   // (slow router, WiFi only up later). Without this retry, one failed boot-time sync
@@ -2676,6 +2821,7 @@ void loop() {
     if (t > 1700000000) {            // 2023-11-14 — safely past the un-synced default
       timeValid = true;
       Serial.println("NTP synced late — schedules resumed");
+      bootEpoch = t - (time_t)(millis() / 1000);
       expireStaleWeatherScale();
     }
   }
@@ -2701,7 +2847,7 @@ void loop() {
     lastSched = now_ms;
     checkSchedules();
     time_t now; struct tm ti{}; time(&now); localtime_r(&now, &ti);
-    { int mMin = programs[0].hour * 60 + programs[0].minute;
+    { int mMin = earliestProgramMinute(programs, NUM_PROGRAMS);   // fetch 2 h before the first program
       int fMin = ((mMin - 120) + 1440) % 1440;
       bool inWindow = (ti.tm_hour == fMin/60 && ti.tm_min >= fMin%60);
       bool cooldown = !weatherFetchActive && (now - lastWeatherAttempt > 900);
