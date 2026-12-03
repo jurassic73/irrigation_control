@@ -74,3 +74,19 @@ bench tests under 30 seconds.
 Logs are on the LittleFS partition (`hist.bin`, `temp.bin`, `wlog.bin`, `clog.json`) and
 config is in NVS. Flashing firmware leaves both alone. `pio run -t uploadfs` would erase
 all four log files — do not add it to the flash workflow.
+
+## Pending for the next flash
+
+Owner, 2026-12-03 (not done yet; do it the next time the controller is flashed):
+
+- Rename the web page from "Irrigation Control" to "Drip Control": the `<title>` and
+  the `<h1>` in `src/main.cpp` (search for "Irrigation Control"), and the link text in
+  `irrigation-widget.html`. This controller runs the small drip lines; Home Assistant
+  calls it the Drip controller (entities `*.drip_*`), and the main-yard irrigation
+  controller is a different device.
+- Change only the visible name. Keep the repo name, the `X-Irrigation` header and the
+  API as they are: Home Assistant depends on them.
+- Bump `FW_VERSION` to 1.3.1, and delete this section once the new firmware is on the
+  controller.
+- The owner plans to bring the controller indoors and flash it over USB; an
+  over-the-air update (README, "Over-the-air updates") works too since 1.3.0.
