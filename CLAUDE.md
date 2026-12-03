@@ -52,7 +52,15 @@ older than the newest SDK, run it as
 
 Flashing: build with `pio run`. The first 1.3.0 flash is over USB (right-hand USB-C
 port); after that, upload over WiFi with `espota.py` as in the README, using
-`OTA_PASSWORD` from the local `src/secrets.h`. Never print the password.
+`OTA_PASSWORD` from the local `src/secrets.h`. Never print the password. On a Mac with
+the firewall on, run espota with `/usr/bin/python3` and `-I <Mac IP>`, or the
+controller cannot connect back ("No response from device").
+
+Keep the platform pinned to core 2.0.17 (see `platformio.ini`): a core 3 build reads
+the LittleFS logs as the wrong size and drops them. This happened once, on
+2026-12-03, and was undone by restoring the LittleFS partition from a full-flash
+backup. Before flashing a build from a new toolchain, back up the flash
+(`esptool.py read-flash 0 0x800000`, about 12 min at 115200 baud).
 
 Every `POST` needs an `X-Irrigation: 1` header since 1.3.0; without it the controller
 answers 403. Include it in any curl test.

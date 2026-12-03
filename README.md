@@ -119,12 +119,16 @@ If water drips from the black valve body itself (not from a fitting), the intern
 
 ### Resource usage (current build)
 
-Firmware 1.3.0 with over-the-air updates on:
+Firmware 1.3.0 with over-the-air updates on (Arduino core 2.0.17):
 
 |       | Used     | Available | %   |
 | ----- | -------- | --------- | --- |
-| RAM   | 71 KB    | 320 KB    | 22% |
-| Flash | 1,313 KB | 3,264 KB  | 40% |
+| RAM   | 61 KB    | 320 KB    | 19% |
+| Flash | 1,122 KB | 3,264 KB  | 34% |
+
+`platformio.ini` pins the platform to Arduino core 2.0.17: the logs on LittleFS are
+stored as raw structs, and a core 3.x build (64-bit `time_t`) cannot read the files a
+core 2 build wrote.
 
 ## Setup
 
@@ -170,6 +174,11 @@ so the enclosure can stay closed. Build as usual (`pio run`), then send the imag
 python3 ~/.platformio/packages/framework-arduinoespressif32/tools/espota.py \
   -i <controller IP or irrigation.local> -a '<OTA_PASSWORD>' -f .pio/build/esp32/firmware.bin
 ```
+
+`espota.py` asks the controller to connect back to the computer, so the computer must
+accept incoming connections. On macOS with the firewall on, run it with Apple's
+`/usr/bin/python3` (built-in software is allowed in by default) and pass the
+computer's address with `-I <your IP>`.
 
 The controller switches every valve off when an update starts, and reboots into the
 new firmware when it ends. Settings and logs are kept, as with a USB flash.
